@@ -352,28 +352,28 @@ def unpack(x, U_shape, V_shape):
     return dU, dV
 
 
-def solve_gauss_newton_step(U, V, rows, cols, US, VST, Q, R, tol, damp):
-    """Solve (J_UV* J_UV)dx = -J_UV* R.
+def solve_gauss_newton_step(U, V, rows, cols, US, VST, Q_S, residual, tol, damp):
+    """Solve (J_UV* J_UV)dx = -J_UV* residual.
 
     The Gauss-Newton step is the vector dx = (dU, dV), where dU and dV are
     tangent vectors in their respective Grassmann manifolds. The step is the
-    least-squares solution of the system J_UV dx = -R, and it is computed using
-    the LSMR algorithm.
+    least-squares solution of the system J_UV dx = -residual, and it is
+    computed using the LSMR algorithm.
 
-    ``US``, ``VST`` and ``Q`` depend only on the current ``(U, V, S)``, which are
-    fixed for the duration of this call, so they are computed once by the caller
-    and closed over by the matrix-vector products rather than being rebuilt on
-    every LSMR iteration.
+    ``US``, ``VST`` and ``Q_S`` depend only on the current ``(U, V, S)``, which
+    are fixed for the duration of this call, so they are computed once by the
+    caller and closed over by the matrix-vector products rather than being
+    rebuilt on every LSMR iteration.
     """
 
     nvars = U.size + V.size
 
     def matvec(x):
         dU, dV = unpack(x, U.shape, V.shape)
-        return jacobian_UV(U, V, dU, dV, rows, cols, US, VST, Q)
+        return jacobian_UV(U, V, dU, dV, rows, cols, US, VST, Q_S)
 
     def rmatvec(y):
-        dU, dV = jacobian_UV_adj(U, V, y, rows, cols, US, VST, Q)
+        dU, dV = jacobian_UV_adj(U, V, y, rows, cols, US, VST, Q_S)
         return pack(dU, dV)
 
     J_UV = LinearOperator(
@@ -383,7 +383,7 @@ def solve_gauss_newton_step(U, V, rows, cols, US, VST, Q, R, tol, damp):
         dtype=U.dtype,
     )
 
-    step = lsmr(J_UV, -R.ravel(), atol=tol, btol=tol, damp=damp)[0]
+    step = lsmr(J_UV, -residual.ravel(), atol=tol, btol=tol, damp=damp)[0]
 
     return unpack(step, U.shape, V.shape)
 
@@ -544,7 +544,7 @@ def optspace(X, dimensions=3, max_iter=10000, tol=1e-5, method="GD"):
     elif method not in ("GN", "GD"):
         raise ValueError("Method must be 'GN' or 'GD'")
 
-    elif type(max_iter) is not int or max_iter < 1:
+    elif not np.issubdtype(type(max_iter), np.integer) or max_iter < 1:
         raise ValueError("Max_iter must be a positive integer")
 
     # Create observed mask
