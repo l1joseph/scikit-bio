@@ -1,0 +1,633 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index e409c104..ba190aaf 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -21,6 +21,7 @@
+ * The Numba backend for `permanova` now also accelerates condensed-form distance matrices, which previously fell back to the slower per-permutation kernel instead of the single-pass row-tile kernel.
+ * Improved `TreeNode.copy` such that it can handle node cross-references correctly: If a node attribute refers to another node in the tree, the copied node attribute will be redirected to the corresponding node in the new tree ([#2497](https://github.com/scikit-bio/scikit-bio/pull/2497)).
+ * On a GPU-resident matrix, the fused Numba kernel accelerates `permanova` and `mantel` on the device; on a datacenter GPU it is much faster than the CPU engines (for example, `permanova` at 25000 samples and 9999 permutations in about 7 s versus about 426 s for OpenMP Cython on an MI300X) [#2511](https://github.com/scikit-bio/scikit-bio/pull/2511).
++* `dirmult_lme` now fits its default random-intercept model for all features of a posterior draw at once, using the closed form of the REML profile likelihood, instead of running one numeric optimization per feature through statsmodels' `MixedLM.fit`. Estimates, standard errors, *p*-values and confidence intervals are computed from the same profile likelihood and the same observed information matrix that `MixedLM` uses. Supplying `re_formula`, `vc_formula`, `model_kwargs`, `fit_method` or `fit_kwargs` selects a model or optimizer with no closed form and falls back to the previous per-feature path. Reported values can differ slightly from previous versions on replicates where `MixedLM`'s iterative optimizer stopped short of the optimum; in those cases the new fit attains the higher log-likelihood.
+ * Vectorized Welch's *t*-test in `dirmult_ttest`, replacing the per-draw statsmodels `CompareMeans` object construction with a closed-form NumPy/SciPy computation across all posterior draws. Results are numerically identical to the previous implementation while avoiding hundreds of Python-level object constructions per call. `dirmult_ttest` now also raises `ValueError` for `draws < 1`, rather than the previous implementation's uncontrolled empty-array behavior.
+ 
+ ### Bug Fixes
+diff --git a/skbio/stats/composition/_dirmult.py b/skbio/stats/composition/_dirmult.py
+index d6ac8929..60215938 100644
+--- a/skbio/stats/composition/_dirmult.py
++++ b/skbio/stats/composition/_dirmult.py
+@@ -14,6 +14,7 @@ import pandas as pd
+ from skbio.util import get_rng
+ from skbio.table._tabular import _ingest_table
+ from ._base import _check_composition
++from ._lme import _RandIntDesign, _randint_applicable, _randint_fit
+ from ._utils import (
+     _check_metadata,
+     _check_grouping,
+@@ -427,6 +428,8 @@ def dirmult_ttest(
+     return res
+ 
+ 
++
++
+ def dirmult_lme(
+     table,
+     metadata,
+@@ -512,10 +515,12 @@ def dirmult_lme(
+         Optimization method for model fitting. Can be a single method name, or a list
+         of method names to be tried sequentially. See `statsmodels.optimization
+         <https://www.statsmodels.org/stable/optimization.html>`_
+-        for available methods. If None, a default list of methods will be tried.
++        for available methods. If None (default), the default model is solved in
++        closed form and no iterative optimizer is used. See Notes.
+     fit_converge : bool, optional
+         If True, model fittings that were completed but did not converge will be
+-        excluded from the calculation of final statistics. Default is False.
++        excluded from the calculation of final statistics. Default is False. Setting
++        this selects the iterative optimizer, which is what reports convergence.
+     fit_warnings : bool, optional
+         Issue warnings if any during the model fitting process. Default is False.
+         Warnings are usually issued when the optimization methods do not converge,
+@@ -573,6 +578,26 @@ def dirmult_lme(
+     statsmodels.formula.api.mixedlm
+     statsmodels.regression.mixed_linear_model.MixedLM
+ 
++    Notes
++    -----
++    The default model has one random intercept per group, for which the REML fit
++    has a closed form. In that case all features of a replicate are fitted at once
++    by maximizing the one-dimensional profile likelihood over the ratio of the
++    group variance to the residual variance, instead of running one numeric
++    optimization per feature through ``MixedLM.fit``. The estimates, standard
++    errors, *p*-values and confidence intervals are those of ``MixedLM``, computed
++    from the same REML profile likelihood and the same observed information matrix.
++
++    Supplying ``re_formula``, ``vc_formula``, ``model_kwargs``, ``fit_method``,
++    ``fit_kwargs`` or ``fit_converge`` selects a model, an optimizer, or a
++    convergence filter that has no closed form, and falls back to fitting each
++    feature separately with ``MixedLM``.
++
++    .. versionchanged:: 0.7.4
++        The default random-intercept model is fitted for all features at once.
++        Results may differ slightly from earlier versions on replicates where the
++        iterative optimizer of ``MixedLM`` stopped short of the optimum.
++
+     Examples
+     --------
+     >>> import pandas as pd
+@@ -603,19 +628,20 @@ def dirmult_lme(
+     ...                      grouping='patient', seed=0, p_adjust='sidak')
+     >>> result
+       FeatureID  Covariate  Reps  Log2(FC)   CI(2.5)  CI(97.5)    pvalue  \
+-    0        Y1       time   128 -0.210769 -1.532255  1.122148  0.403737
+-    1        Y1  treatment   128 -0.744061 -3.401978  1.581917  0.252057
+-    2        Y2       time   128  0.210769 -1.122148  1.532255  0.403737
+-    3        Y2  treatment   128  0.744061 -1.581917  3.401978  0.252057
++    0        Y1       time   128 -0.210769 -1.532255  1.123699  0.404007
++    1        Y1  treatment   128 -0.744061 -3.401965  1.500992  0.250282
++    2        Y2       time   128  0.210769 -1.123699  1.532255  0.404007
++    3        Y2  treatment   128  0.744061 -1.500992  3.401965  0.250282
+     <BLANKLINE>
+          qvalue  Signif
+-    0  0.644470   False
+-    1  0.440581   False
+-    2  0.644470   False
+-    3  0.440581   False
++    0  0.644793   False
++    1  0.437922   False
++    2  0.644793   False
++    3  0.437922   False
+ 
+     """
+     from scipy.optimize import OptimizeWarning
++    from scipy.special import ndtr, ndtri
+     from statsmodels.regression.mixed_linear_model import MixedLM, VCSpec
+     from statsmodels.tools.sm_exceptions import ConvergenceWarning
+ 
+@@ -708,6 +734,22 @@ def dirmult_lme(
+ 
+     fit_fail_msg = "LME fit failed for feature {} in replicate {}, outputting NaNs."
+ 
++    # The default model is a single random intercept per group, whose REML fit
++    # has a closed form that can be evaluated for all features at once. Any
++    # setting that changes the random effects structure or the model/fit
++    # arguments falls back to per-feature `MixedLM.fit`.
++    batched = _randint_applicable(
++        re_formula, vc_formula, model_kwargs, fit_kwargs, fit_method, fit_converge
++    )
++    gamma_buf = row_mean_buf = None
++    if batched:
++        design = _RandIntDesign(exog_mat, grouping, n_groups)
++        z975 = ndtri(0.975)
++        # Only the batched path is free to reuse the draw buffers; `MixedLM`
++        # keeps a reference to the response array it is handed.
++        gamma_buf = np.empty(matrix.shape)
++        row_mean_buf = np.empty(matrix.shape[0])
++
+     with catch_warnings():
+         if not fit_warnings:
+             simplefilter("ignore", UserWarning)
+@@ -719,7 +761,38 @@ def dirmult_lme(
+ 
+         for i in range(draws):
+             # Resample data in a Dirichlet-multinomial distribution.
+-            dir_mat = _dirmult_draw(matrix, rng)
++            dir_mat = _dirmult_draw(matrix, rng, gamma_buf, row_mean_buf)
++
++            if batched:
++                # The batched fit screens degenerate features itself, so only a
++                # failure of the shared design reaches this handler.
++                try:
++                    beta, bse, ok = _randint_fit(design, dir_mat)[:3]
++                except Exception:
++                    for j in range(n_feats):
++                        warn(fit_fail_msg.format(features[j], i), UserWarning)
++                    continue
++
++                beta, bse = beta[covar_range].T, bse[covar_range].T
++                # `MixedLM` reports normal, not t, statistics here.
++                with np.errstate(divide="ignore", invalid="ignore"):
++                    pvals = 2.0 * ndtr(-np.abs(beta / bse))
++                half = z975 * bse
++                if ok.all():
++                    coef += beta
++                    pval += pvals
++                    np.minimum(lower, beta - half, out=lower)
++                    np.maximum(upper, beta + half, out=upper)
++                    fitted += 1
++                else:
++                    coef[ok] += beta[ok]
++                    pval[ok] += pvals[ok]
++                    lower[ok] = np.minimum(lower[ok], beta[ok] - half[ok])
++                    upper[ok] = np.maximum(upper[ok], beta[ok] + half[ok])
++                    fitted += ok
++                    for j in np.flatnonzero(~ok):
++                        warn(fit_fail_msg.format(features[j], i), UserWarning)
++                continue
+ 
+             # Fit a linear mixed effects (LME) model for each feature.
+             for j in range(n_feats):
+diff --git a/skbio/stats/composition/_lme.py b/skbio/stats/composition/_lme.py
+new file mode 100644
+index 00000000..c076035c
+--- /dev/null
++++ b/skbio/stats/composition/_lme.py
+@@ -0,0 +1,351 @@
++# ----------------------------------------------------------------------------
++# Copyright (c) 2013--, scikit-bio development team.
++#
++# Distributed under the terms of the Modified BSD License.
++#
++# The full license is in the file LICENSE.txt, distributed with this software.
++# ----------------------------------------------------------------------------
++
++r"""Batched REML fitting of random-intercept linear mixed-effects models.
++
++Fits :math:`y = X\beta + u_g + \epsilon` with one random intercept per group,
++for many response vectors that share a single design, in one set of array
++operations. This is the model that
++:class:`~statsmodels.regression.mixed_linear_model.MixedLM` fits by default, and
++the estimates, standard errors and log-likelihood here agree with it to
++floating-point precision at the same variance ratio.
++
++Notes
++-----
++Writing :math:`\theta` for the ratio of the group variance to the residual
++variance, the marginal covariance of group :math:`g` is
++:math:`\sigma^2 (I + \theta 1 1^T)`, whose inverse and log-determinant are
++available in closed form. Profiling out :math:`\beta` and :math:`\sigma^2`
++leaves a one-dimensional maximization over :math:`\theta`, in which every term
++is a contraction of per-group sums of the design with per-group sums of the
++response. The design half is therefore computed once and reused for every
++response vector, and the maximization runs for all of them at once.
++
++"""
++
++from typing import NamedTuple
++
++import numpy as np
++
++# Search bounds and resolution for the maximization, in log(theta).
++_LOG_LO = -20.0
++_LOG_HI = 20.0
++_N_GRID = 65
++_N_REFINE = 45
++_STEP = (_LOG_HI - _LOG_LO) / (_N_GRID - 1)
++_LOG_GRID = np.linspace(_LOG_LO, _LOG_HI, _N_GRID)
++
++# Golden-section constant of the batched line search.
++_INV_PHI = 0.5 * (np.sqrt(5.0) - 1.0)
++
++# Largest number of cells held in one temporary array. Features are fitted in
++# blocks sized against this, bounding both the (n_groups, n_feats) reductions
++# and the (n_feats, n_covars, n_covars) stacks.
++_BLOCK_CELLS = 1 << 21
++
++
++class _Summary(NamedTuple):
++    """Per-feature sufficient statistics of a response matrix."""
++
++    xty: np.ndarray  # X'y, shape (n_covars, n_feats)
++    gsum: np.ndarray  # per-group sums of y, shape (n_groups, n_feats)
++    gsum2: np.ndarray  # their squares, shape (n_groups, n_feats)
++    yty: np.ndarray  # y'y, shape (n_feats,)
++
++
++class _GridPoint(NamedTuple):
++    """Design-only quantities at one fixed point of the search grid."""
++
++    scaled_sums: np.ndarray  # (X_g'1 scaled by the group weight), (k, g)
++    weight: np.ndarray  # theta / (1 + n_g theta), (g,)
++    xvx_inv: np.ndarray  # (X'V^-1 X)^-1, (k, k)
++    const: float  # the part of the log-likelihood free of the response
++    usable: bool  # False if X'V^-1 X is singular at this theta
++
++
++def _randint_applicable(
++    re_formula, vc_formula, model_kwargs, fit_kwargs, fit_method, fit_converge
++):
++    """Report whether the batched fit can serve this model configuration.
++
++    The batched fit covers only the default model, a single random intercept
++    per group fitted by REML. Anything that selects a different random effects
++    structure, a different optimizer, or a convergence filter that only an
++    iterative optimizer can supply must be fitted one feature at a time.
++
++    """
++    return (
++        re_formula is None
++        and vc_formula is None
++        and not model_kwargs
++        and not fit_kwargs
++        and fit_method is None
++        and not fit_converge
++    )
++
++
++class _RandIntDesign:
++    """Design-only quantities of a random-intercept mixed model.
++
++    Holds every part of the REML profile likelihood that depends on the fixed
++    effects design and the grouping but not on the response, so that it is
++    computed once and reused for all features in all replicates.
++
++    Parameters
++    ----------
++    exog : ndarray of shape (n_samples, n_covars)
++        Fixed effects design matrix.
++    groups : ndarray of shape (n_samples,)
++        Group index of each sample, taking values in ``range(n_groups)``.
++    n_groups : int
++        Number of groups.
++
++    """
++
++    def __init__(self, exog, groups, n_groups):
++        self.exog = np.ascontiguousarray(exog, dtype=np.float64)
++        n_obs, self.n_covars = self.exog.shape
++        self.n_groups = n_groups
++        self.dof = float(n_obs - self.n_covars)
++        self.sizes = np.bincount(groups, minlength=n_groups).astype(np.float64)
++
++        # Rows ordered by group, so per-group sums are a `reduceat` reduction.
++        self.order = np.argsort(groups, kind="stable")
++        self.starts = np.searchsorted(groups[self.order], np.arange(n_groups))
++
++        self.sums = np.add.reduceat(self.exog[self.order], self.starts, axis=0)
++        k = self.n_covars
++        self.outer = np.ascontiguousarray(
++            (self.sums[:, :, None] * self.sums[:, None, :]).reshape(n_groups, k * k)
++        )
++        self.xtx_flat = (self.exog.T @ self.exog).ravel()
++
++        # Repeated group sizes collapse the log-determinant of V to one
++        # logarithm per distinct size rather than one per group.
++        uniq, counts = np.unique(self.sizes, return_counts=True)
++        self.uniq_sizes = uniq
++        self.uniq_counts = counts.astype(np.float64)
++
++        # Additive constant of the REML log-likelihood, free of theta. A design
++        # with no residual degrees of freedom cannot be fitted at all; leave the
++        # constant at zero and let the linear algebra raise.
++        if self.dof > 0:
++            self.llf_const = (
++                0.5 * self.dof * (np.log(self.dof) - np.log(2 * np.pi) - 1.0)
++            )
++        else:
++            self.llf_const = 0.0
++
++        self.grid = [self._grid_point(np.exp(x)) for x in _LOG_GRID]
++
++    def _grid_point(self, theta):
++        """Precompute the design half of the objective at one fixed theta."""
++        k = self.n_covars
++        weight = theta / (1.0 + self.sizes * theta)
++        xvx = (self.xtx_flat - weight @ self.outer).reshape(k, k)
++        sign, logdet_x = np.linalg.slogdet(xvx)
++        if sign <= 0:
++            return _GridPoint(None, weight, None, -np.inf, False)
++        logdet_v = self.uniq_counts @ np.log1p(self.uniq_sizes * theta)
++        return _GridPoint(
++            scaled_sums=np.ascontiguousarray((self.sums * weight[:, None]).T),
++            weight=weight,
++            xvx_inv=np.linalg.inv(xvx),
++            const=-0.5 * logdet_v - 0.5 * logdet_x + self.llf_const,
++            usable=True,
++        )
++
++    def summarize(self, resp):
++        """Reduce a response matrix to per-feature sufficient statistics."""
++        gsum = np.add.reduceat(resp[self.order], self.starts, axis=0)
++        return _Summary(
++            xty=self.exog.T @ resp,
++            gsum=gsum,
++            gsum2=gsum * gsum,
++            yty=np.einsum("ij,ij->j", resp, resp),
++        )
++
++
++def _randint_llf(des, logdet_v, logdet_x, qform):
++    """Assemble the REML profile log-likelihood from its three terms."""
++    # A degenerate feature can drive `qform` to zero; the resulting -inf makes
++    # the search reject that theta, and the caller screens the final fit.
++    with np.errstate(divide="ignore", invalid="ignore"):
++        return (
++            -0.5 * logdet_v
++            - 0.5 * des.dof * np.log(qform)
++            - 0.5 * logdet_x
++            + des.llf_const
++        )
++
++
++def _randint_profile(des, theta, stats):
++    """Evaluate the objective and its by-products at per-feature ``theta``."""
++    k, n_feats = des.n_covars, theta.shape[0]
++    dinv = 1.0 / (1.0 + des.sizes[:, None] * theta[None, :])
++    weight = theta[None, :] * dinv
++    xvx = (des.xtx_flat[None, :] - np.ascontiguousarray(weight.T) @ des.outer).reshape(
++        n_feats, k, k
++    )
++
++    # One feature whose theta makes X'V^-1 X singular must not abort the whole
++    # batch: it is solved against the identity and then scored as impossible.
++    sign, logdet_x = np.linalg.slogdet(xvx)
++    bad = sign <= 0
++    if bad.any():
++        xvx = np.where(bad[:, None, None], np.eye(k), xvx)
++
++    xvy = des.sums.T @ (weight * stats.gsum)
++    np.subtract(stats.xty, xvy, out=xvy)
++    yvy = stats.yty - np.einsum("gp,gp->p", weight, stats.gsum2)
++    beta = np.linalg.solve(xvx, xvy.T[:, :, None])[:, :, 0].T
++    qform = yvy - np.einsum("kp,kp->p", xvy, beta)
++    logdet_v = des.uniq_counts @ np.log1p(np.outer(des.uniq_sizes, theta))
++    llf = _randint_llf(des, logdet_v, logdet_x, qform)
++    if bad.any():
++        beta[:, bad] = np.nan
++        llf = np.where(bad, -np.inf, llf)
++    return llf, dinv, xvx, beta, qform
++
++
++def _randint_scan(des, stats, n_feats):
++    """Bracket the maximizer of each feature on the shared log-theta grid."""
++    best = np.zeros(n_feats, dtype=int)
++    best_llf = np.full(n_feats, -np.inf)
++    for pos, point in enumerate(des.grid):
++        if not point.usable:
++            continue
++        xvy = stats.xty - point.scaled_sums @ stats.gsum
++        yvy = stats.yty - point.weight @ stats.gsum2
++        qform = yvy - np.einsum("kp,kp->p", xvy, point.xvx_inv @ xvy)
++        with np.errstate(divide="ignore", invalid="ignore"):
++            cur = point.const - 0.5 * des.dof * np.log(qform)
++        better = cur > best_llf
++        best_llf[better] = cur[better]
++        best[better] = pos
++    return best
++
++
++def _randint_fit(des, resp):
++    """Fit one random-intercept model per column of ``resp``.
++
++    Parameters
++    ----------
++    des : _RandIntDesign
++        Precomputed design quantities.
++    resp : ndarray of shape (n_samples, n_feats)
++        Response vectors, one per feature.
++
++    Returns
++    -------
++    beta : ndarray of shape (n_covars, n_feats)
++        Fixed effects estimates.
++    bse : ndarray of shape (n_covars, n_feats)
++        Standard errors of the fixed effects.
++    ok : ndarray of shape (n_feats,)
++        Features whose fit produced usable statistics.
++    theta : ndarray of shape (n_feats,)
++        Fitted ratio of the group variance to the residual variance.
++    llf : ndarray of shape (n_feats,)
++        REML log-likelihood at the fit.
++
++    """
++    n_feats = resp.shape[1]
++    block = max(1, _BLOCK_CELLS // max(des.n_groups, des.n_covars**2, 1))
++    if n_feats <= block:
++        return _randint_fit_block(des, resp)
++    parts = [
++        _randint_fit_block(des, resp[:, i : i + block])
++        for i in range(0, n_feats, block)
++    ]
++    return tuple(np.concatenate(x, axis=-1) for x in zip(*parts))
++
++
++def _randint_fit_block(des, resp):
++    """Fit a block of features small enough to hold in one set of temporaries."""
++    stats = des.summarize(resp)
++
++    # Bracket the maximizer on a shared log-theta grid before refining it. A
++    # flat or boundary-seeking likelihood therefore cannot strand the search at
++    # an arbitrary starting point, which is how the iterative optimizers in
++    # `MixedLM.fit` fail on these data.
++    best = _randint_scan(des, stats, resp.shape[1])
++    lo = _LOG_LO + (best - 1) * _STEP
++    hi = _LOG_LO + (best + 1) * _STEP
++
++    # Batched golden-section search on log theta.
++    left = hi - _INV_PHI * (hi - lo)
++    right = lo + _INV_PHI * (hi - lo)
++    f_left = -_randint_profile(des, np.exp(left), stats)[0]
++    f_right = -_randint_profile(des, np.exp(right), stats)[0]
++    for _ in range(_N_REFINE):
++        take_left = f_left < f_right
++        hi = np.where(take_left, right, hi)
++        lo = np.where(take_left, lo, left)
++        span = _INV_PHI * (hi - lo)
++        new_left = np.where(take_left, hi - span, right)
++        new_right = np.where(take_left, left, lo + span)
++        probe = np.where(take_left, new_left, new_right)
++        f_probe = -_randint_profile(des, np.exp(probe), stats)[0]
++        f_left, f_right = (
++            np.where(take_left, f_probe, f_right),
++            np.where(take_left, f_left, f_probe),
++        )
++        left, right = new_left, new_right
++
++    return _randint_stats(des, np.exp(0.5 * (lo + hi)), stats)
++
++
++def _randint_stats(des, theta, stats):
++    """Fixed effects and their standard errors at the fitted ``theta``."""
++    llf, dinv, xvx, beta, qform = _randint_profile(des, theta, stats)
++    dof, sums, sizes = des.dof, des.sums, des.sizes
++    k, n_feats = des.n_covars, theta.shape[0]
++
++    with np.errstate(divide="ignore", invalid="ignore"):
++        rsum = dinv * (stats.gsum - sums @ beta)
++        ssum = sizes[:, None] * dinv
++        dinv2 = dinv * dinv
++
++        cross = sums.T @ (rsum * dinv)
++        b_term = np.einsum("gp,gp->p", rsum, rsum)
++        d_term = 2.0 * np.einsum("gp,gp,gp->p", ssum, rsum, rsum)
++        hess_re = 0.5 * np.einsum("gp,gp->p", ssum, ssum) - 0.5 * dof * (
++            d_term / qform - b_term**2 / qform**2
++        )
++        pmat = (np.ascontiguousarray(dinv2.T) @ des.outer).reshape(n_feats, k, k)
++        fmat = 2.0 * (np.ascontiguousarray((ssum * dinv2).T) @ des.outer).reshape(
++            n_feats, k, k
++        )
++        xvx_inv = np.linalg.inv(xvx)
++        prod = xvx_inv @ pmat
++        hess_re = hess_re + 0.5 * (
++            np.einsum("pij,pji->p", prod, prod) - np.einsum("pij,pji->p", xvx_inv, fmat)
++        )
++
++        # Fixed effects block of the inverse observed information, obtained as
++        # the Schur complement against the single variance parameter. This is
++        # what `MixedLM` reports; it differs from scale * (X'V^-1 X)^-1 by
++        # about 1%.
++        prec = dof / qform
++        schur = prec[:, None, None] * xvx + np.einsum(
++            "kp,lp,p->pkl", cross, cross, prec**2 / hess_re
++        )
++        bse = np.sqrt(np.einsum("pkk->pk", np.linalg.inv(schur))).T
++
++    # An indefinite Schur complement means the observed information is not
++    # positive definite, which happens when theta is estimated at the boundary.
++    # `MixedLM` returns NaN standard errors in the same situation. A zero
++    # standard error would turn into an infinite test statistic, so screen it
++    # out here rather than report a p-value of exactly zero.
++    ok = (
++        np.isfinite(beta).all(axis=0)
++        & np.isfinite(bse).all(axis=0)
++        & (bse > 0).all(axis=0)
++    )
++    return beta, bse, ok, theta, llf
+diff --git a/skbio/stats/composition/tests/test_dirmult.py b/skbio/stats/composition/tests/test_dirmult.py
+index f2faef30..fd922094 100644
+--- a/skbio/stats/composition/tests/test_dirmult.py
++++ b/skbio/stats/composition/tests/test_dirmult.py
+@@ -6,6 +6,7 @@
+ # The full license is in the file LICENSE.txt, distributed with this software.
+ # ----------------------------------------------------------------------------
+ 
++import warnings
+ from unittest import TestCase, main
+ 
+ import numpy as np
+@@ -16,6 +17,9 @@ import pandas.testing as pdt
+ from skbio.stats.composition._dirmult import (
+     dirmult_ttest, dirmult_lme, _welch_draw_stats,
+ )
++from skbio.stats.composition._lme import (
++    _RandIntDesign, _randint_applicable, _randint_fit,
++)
+ 
+ 
+ class DirMultTTestTests(TestCase):
+@@ -379,6 +383,59 @@ class DirMultLMETests(TestCase):
+         # npt.assert_array_equal(res["qvalue"].round(3), np.array([
+         #     0.274, 0.463, 0.645, 0.766, 0.251, 0.703, 0.400, 0.415]))
+ 
++    def test_dirmult_lme_randint_matches_mixedlm(self):
++        # The batched random-intercept fit must reproduce MixedLM wherever
++        # MixedLM's own optimizer actually reaches the optimum.
++        from statsmodels.regression.mixed_linear_model import MixedLM
++
++        rng = np.random.default_rng(0)
++        for sizes in ([4] * 12, [2] * 25, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]):
++            groups = np.repeat(np.arange(len(sizes)), sizes)
++            n = len(groups)
++            exog = np.column_stack([np.ones(n), rng.normal(size=(n, 2))])
++            u = rng.normal(size=(len(sizes), 6))
++            resp = (exog @ rng.normal(size=(3, 6)) + u[groups]
++                    + rng.normal(size=(n, 6)))
++            des = _RandIntDesign(exog, groups, len(sizes))
++            beta, bse, ok, theta, llf = _randint_fit(des, resp)
++            self.assertTrue(ok.all())
++            self.assertTrue(np.all(np.isfinite(theta)) and np.all(theta > 0))
++            for j in range(resp.shape[1]):
++                with warnings.catch_warnings():
++                    warnings.simplefilter("ignore")
++                    exp = MixedLM(resp[:, j], exog, groups).fit()
++                # Only compare where MixedLM found the same likelihood; where
++                # it stopped early, the batched fit is the better optimum.
++                if llf[j] - exp.llf > 1e-6:
++                    self.assertGreater(llf[j], exp.llf)
++                    continue
++                npt.assert_allclose(beta[:, j], exp.fe_params, rtol=1e-4)
++                npt.assert_allclose(bse[:, j], exp.bse_fe, rtol=1e-3)
++                npt.assert_allclose(llf[j], exp.llf, rtol=1e-9)
++
++    def test_dirmult_lme_randint_fallback(self):
++        # Arguments that select a different model, optimizer or convergence
++        # filter must route to the per-feature MixedLM path, and still work.
++        defaults = dict(re_formula=None, vc_formula=None, model_kwargs={},
++                        fit_kwargs={}, fit_method=None, fit_converge=False)
++        common = dict(table=self.table, metadata=self.metadata,
++                      formula="Covar2 + Covar3", grouping="Covar1",
++                      draws=1, seed=0)
++        for extra in (
++            {"re_formula": "1"},
++            {"vc_formula": {"Covar2": "0 + C(Covar2)"}},
++            {"model_kwargs": {"use_sqrt": False}},
++            {"fit_kwargs": {"reml": False}},
++            {"fit_method": "bfgs"},
++            {"fit_converge": True},
++        ):
++            self.assertFalse(_randint_applicable(**{**defaults, **extra}))
++            res = dirmult_lme(**common, **extra)
++            self.assertIsInstance(res, pd.DataFrame)
++
++        # The documented default is the only configuration that batches.
++        self.assertTrue(_randint_applicable(**defaults))
++
+     def test_dirmult_lme_vc_formula(self):
+         res = dirmult_lme(
+             table=self.table, metadata=self.metadata, formula="Covar2 + Covar3",
+@@ -406,13 +463,14 @@ class DirMultLMETests(TestCase):
+ 
+     def test_dirmult_lme_fit_warnings(self):
+         # Convergence warnings are frequently raised during model fitting.
++        # An explicit fit method selects the per-feature MixedLM code path.
+         from statsmodels.tools.sm_exceptions import ConvergenceWarning
+ 
+         with self.assertWarns(ConvergenceWarning):
+             dirmult_lme(table=self.table, metadata=self.metadata,
+                         formula="Covar2 + Covar3", grouping="Covar1",
+                         draws=1, seed=0, p_adjust="sidak",
+-                        fit_warnings=True)
++                        fit_method="bfgs", fit_warnings=True)
+ 
+     def test_dirmult_lme_fail_all(self):
+         # Supply a non-existent optimization method to make it fail.
+@@ -492,8 +550,8 @@ class DirMultLMETests(TestCase):
+             draws=8, seed=0, p_adjust="sidak")
+ 
+         npt.assert_array_equal(res["Log2(FC)"].round(5), [-0.28051, 0.32118, -0.04067])
+-        npt.assert_array_equal(res["CI(2.5)"].round(5), [-0.41639, 0.18745, -0.16542])
+-        npt.assert_array_equal(res["CI(97.5)"].round(5), [-0.14359, 0.46473, 0.07706])
++        npt.assert_array_equal(res["CI(2.5)"].round(5), [-0.41506, 0.18745, -0.16443])
++        npt.assert_array_equal(res["CI(97.5)"].round(5), [-0.14361, 0.46473, 0.07583])
+ 
+         # confirm expected fold change is within confidence interval
+         npt.assert_array_less(exp_lfc, res['CI(97.5)'])
